@@ -1,0 +1,12 @@
+# Optional: add with -f compose.auth.yml after the primary Compose file.
+services:
+  samba-admin-ui:
+    environment:
+      UI_ADMIN_PASSWORD_FILE: /run/secrets/ui_admin_password
+    volumes:
+      - type: bind
+        source: ./secrets/ui_admin_password
+        target: /run/secrets/ui_admin_password
+        read_only: true
+        bind:
+          create_host_path: false

@@ -3,11 +3,9 @@ WORKDIR /app
 COPY app/go.mod app/go.sum ./
 RUN go mod download
 
-RUN go mod download
 COPY app/ ./
-COPY entrypoint.sh ./
 
-RUN CGO_ENABLED=0 GOOS=linux go build -o /out/samba-admin-ui ./main.go
+RUN CGO_ENABLED=0 GOOS=linux go build -o /out/samba-admin-ui .
 
 FROM debian:bookworm-slim
 

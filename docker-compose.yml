@@ -7,7 +7,7 @@ services:
 
     # UI
     ports:
-      - "8080:8080"
+      - "${UI_BIND_IP:-127.0.0.1}:8080:8080"
 
       # Samba ports (ohne host network mode)
       - "445:445/tcp"

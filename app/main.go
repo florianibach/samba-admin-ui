@@ -2,7 +2,9 @@ package main
 
 import (
 	"embed"
+	"errors"
 	"html/template"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -10,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/florianibach/samba-admin-ui/internal/reconcile"
@@ -34,6 +37,7 @@ type App struct {
 	shareRoot string
 	store     *state.Store
 
+	mu         sync.RWMutex // serialize mutations and keep reads clear of partial updates
 	lastReload time.Time
 }
 
@@ -41,6 +45,14 @@ func main() {
 	addr := getenv("HTTP_ADDR", ":8080")
 	smbConf := getenv("SMB_CONF", "/etc/samba/smb.conf")
 	shareRoot := getenv("SHARE_ROOT", "/shares")
+	passwordFile := os.Getenv("UI_ADMIN_PASSWORD_FILE")
+	auth, err := adminAuth(getenv("UI_ADMIN_USER", "admin"), passwordFile)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if passwordFile == "" {
+		log.Print("admin UI authentication disabled; use a trusted network or authenticated proxy")
+	}
 
 	base := template.Must(template.New("").Funcs(template.FuncMap{
 		"now": time.Now,
@@ -50,8 +62,6 @@ func main() {
 		base:      base,
 		smbConf:   smbConf,
 		shareRoot: shareRoot,
-
-		lastReload: time.Now(),
 	}
 
 	dbPath := getenv("APP_DB", "/data/app.db")
@@ -67,10 +77,21 @@ func main() {
 		}
 	}
 
-	mux := http.NewServeMux()
-	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+	assets, err := fs.Sub(staticFS, "static")
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("samba-admin-ui listening on %s", addr)
+	server := &http.Server{Addr: addr, Handler: withHeaders(auth(app.routes(assets))), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
+	log.Fatal(server.ListenAndServe())
+}
 
-	mux.HandleFunc("/", app.dashboard)
+func (a *App) routes(assets fs.FS) http.Handler {
+	app := a
+	mux := http.NewServeMux()
+	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(assets))))
+
+	mux.HandleFunc("GET /{$}", app.dashboard)
 	mux.HandleFunc("/shares", app.shares)
 	mux.HandleFunc("/shares/", app.shareDetail) // /shares/{name}
 	mux.HandleFunc("/users", app.users)
@@ -94,8 +115,18 @@ func main() {
 	mux.HandleFunc("/shares/enable", app.shareEnable)
 	mux.HandleFunc("/shares/delete", app.shareDelete)
 
-	log.Printf("samba-admin-ui listening on %s", addr)
-	log.Fatal(http.ListenAndServe(addr, withHeaders(mux)))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/static/") {
+			if r.Method == http.MethodPost {
+				a.mu.Lock()
+				defer a.mu.Unlock()
+			} else {
+				a.mu.RLock()
+				defer a.mu.RUnlock()
+			}
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func withHeaders(next http.Handler) http.Handler {
@@ -142,7 +173,7 @@ func (a *App) shares(w http.ResponseWriter, r *http.Request) {
 	indexPath := getenv("UI_SHARES_INDEX", "/etc/samba/shares.d/ui/shares.conf")
 	managed, managedErr := samba.ReadManagedSharesIndex(indexPath)
 	if managedErr != nil {
-		// log + treat as empty so UI still works
+		log.Printf("read managed share index: %v", managedErr)
 		managed = map[string]samba.ManagedShareState{}
 	}
 
@@ -370,14 +401,14 @@ func (a *App) userCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := strings.TrimSpace(r.FormValue("name"))
-	if name == "" {
-		http.Error(w, "name required", 400)
+	if !samba.ValidAccountName(name) {
+		http.Error(w, "invalid account name", 400)
 		return
 	}
 
 	pass := r.FormValue("password")
 	confirm := r.FormValue("confirm_password")
-	if pass == "" || confirm == "" {
+	if pass == "" || confirm == "" || strings.ContainsAny(pass, "\r\n\x00") {
 		http.Error(w, "password required", 400)
 		return
 	}
@@ -387,7 +418,7 @@ func (a *App) userCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	uid, err := parseOptionalInt(r.FormValue("uid"))
-	if err != nil {
+	if err != nil || (uid != nil && *uid < 1000) {
 		http.Error(w, "invalid uid", 400)
 		return
 	}
@@ -397,21 +428,18 @@ func (a *App) userCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := a.store.UpsertUser(state.User{
-		Name: name,
-		UID:  uid,
-		GID:  gid,
-	}); err != nil {
+	existing, err := samba.ListSambaUsers()
+	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-
-	if _, err := reconcile.Apply(a.store); err != nil {
-		http.Error(w, err.Error(), 500)
-		return
+	for _, account := range existing {
+		if strings.EqualFold(name, account) {
+			http.Error(w, "Samba user already exists", 409)
+			return
+		}
 	}
-
-	if err := samba.CreateSambaUser(name, pass); err != nil {
+	if err := a.createAccount(name, pass, uid, gid); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
@@ -425,8 +453,8 @@ func parseOptionalInt(v string) (*int, error) {
 		return nil, nil
 	}
 	n, err := strconv.Atoi(v)
-	if err != nil {
-		return nil, err
+	if err != nil || n <= 0 {
+		return nil, errors.New("ID must be a positive integer")
 	}
 	return &n, nil
 }
@@ -436,10 +464,13 @@ func (a *App) userPassword(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/users", http.StatusSeeOther)
 		return
 	}
-	_ = r.ParseForm()
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
 	name := strings.TrimSpace(r.FormValue("name"))
 	pw := r.FormValue("password")
-	if name == "" || pw == "" {
+	if name == "" || pw == "" || strings.ContainsAny(pw, "\r\n\x00") {
 		http.Error(w, "name and password required", 400)
 		return
 	}
@@ -545,101 +576,47 @@ func (a *App) shareCreate(w http.ResponseWriter, r *http.Request) {
 		Name:       strings.TrimSpace(r.FormValue("name")),
 		Path:       strings.TrimSpace(r.FormValue("path")),
 		ReadOnly:   r.FormValue("readOnly") == "on",
-		Browseable: r.FormValue("browseable") != "off",
+		Browseable: r.FormValue("browseable") == "on",
 		ValidUsers: strings.TrimSpace(r.FormValue("validUsers")),
 	}
 
-	// 0) smb.conf must include our index file (read-only check)
-	if err := samba.CheckSmbConfIncludesIndex(a.smbConf, indexPath); err != nil {
-		form.Error = err.Error() + " (smb.conf is read-only; please add it manually)"
-		a.render(w, "share_create.html", "Create Share", form)
-		return
-	}
-
-	// 1) Write share file: /etc/samba/shares.d/ui/<name>.conf
-	shareFile := filepath.Join(sharesDir, form.Name+".conf")
-	_, err := samba.CreateShareSnippet(sharesDir, samba.CreateShareOptions{
-		Name:       form.Name,
+	if err := samba.ApplyShareChange(a.smbConf, sharesDir, indexPath, form.Name, "create", samba.CreateShareOptions{
 		Path:       form.Path,
 		ReadOnly:   form.ReadOnly,
 		Browseable: form.Browseable,
 		ValidUsers: form.ValidUsers,
-	})
-	if err != nil {
+	}); err != nil {
 		form.Error = err.Error()
 		a.render(w, "share_create.html", "Create Share", form)
 		return
 	}
 
-	// 2) Ensure shares index references that share file
-	if err := samba.EnsureIndexReferencesShare(indexPath, form.Name, shareFile); err != nil {
-		form.Error = "failed to update shares index: " + err.Error()
-		a.render(w, "share_create.html", "Create Share", form)
-		return
-	}
-
-	// 3) Reload Samba
-	if err := samba.ReloadConfig(); err != nil {
-		form.Error = "reload failed: " + err.Error()
-		a.render(w, "share_create.html", "Create Share", form)
-		return
-	}
+	a.lastReload = time.Now()
 
 	http.Redirect(w, r, "/shares", http.StatusSeeOther)
 }
 
 func (a *App) shareDisable(w http.ResponseWriter, r *http.Request) {
-	a.setShareDisabled(w, r, true)
+	a.changeShare(w, r, "disable")
 }
 
 func (a *App) shareEnable(w http.ResponseWriter, r *http.Request) {
-	a.setShareDisabled(w, r, false)
-}
-
-func (a *App) setShareDisabled(w http.ResponseWriter, r *http.Request, disabled bool) {
-	if r.Method != http.MethodPost {
-		http.Redirect(w, r, "/shares", http.StatusSeeOther)
-		return
-	}
-	_ = r.ParseForm()
-	name := strings.TrimSpace(r.FormValue("name"))
-	if name == "" {
-		http.Error(w, "name required", 400)
-		return
-	}
-
-	sharesDir := getenv("UI_SHARES_DIR", "/etc/samba/shares.d/ui")
-	indexPath := getenv("UI_SHARES_INDEX", "/etc/samba/shares.d/ui/shares.conf")
-
-	// require include exists in smb.conf
-	if err := samba.CheckSmbConfIncludesIndex(a.smbConf, indexPath); err != nil {
-		http.Error(w, err.Error(), 400)
-		return
-	}
-
-	shareFile := filepath.Join(sharesDir, name+".conf")
-
-	// Ensure index entry exists (best effort)
-	_ = samba.EnsureIndexReferencesShare(indexPath, name, shareFile)
-
-	if err := samba.SetShareDisabled(indexPath, name, shareFile, disabled); err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-
-	if err := samba.ReloadConfig(); err != nil {
-		http.Error(w, "reload failed: "+err.Error(), 500)
-		return
-	}
-	http.Redirect(w, r, "/shares", http.StatusSeeOther)
+	a.changeShare(w, r, "enable")
 }
 
 func (a *App) shareDelete(w http.ResponseWriter, r *http.Request) {
+	a.changeShare(w, r, "delete")
+}
+
+func (a *App) changeShare(w http.ResponseWriter, r *http.Request, action string) {
 	if r.Method != http.MethodPost {
 		http.Redirect(w, r, "/shares", http.StatusSeeOther)
 		return
 	}
-	_ = r.ParseForm()
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
 	name := strings.TrimSpace(r.FormValue("name"))
 	if name == "" {
 		http.Error(w, "name required", 400)
@@ -649,26 +626,11 @@ func (a *App) shareDelete(w http.ResponseWriter, r *http.Request) {
 	sharesDir := getenv("UI_SHARES_DIR", "/etc/samba/shares.d/ui")
 	indexPath := getenv("UI_SHARES_INDEX", "/etc/samba/shares.d/ui/shares.conf")
 
-	if err := samba.CheckSmbConfIncludesIndex(a.smbConf, indexPath); err != nil {
-		http.Error(w, err.Error(), 400)
-		return
-	}
-
-	shareFile := filepath.Join(sharesDir, name+".conf")
-
-	// Remove from index (only if managed marker exists)
-	if err := samba.RemoveShareFromIndex(indexPath, name); err != nil {
+	if err := samba.ApplyShareChange(a.smbConf, sharesDir, indexPath, name, action, samba.CreateShareOptions{}); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-
-	// Delete share snippet file (ignore if missing)
-	_ = os.Remove(shareFile)
-
-	if err := samba.ReloadConfig(); err != nil {
-		http.Error(w, "reload failed: "+err.Error(), 500)
-		return
-	}
+	a.lastReload = time.Now()
 	http.Redirect(w, r, "/shares", http.StatusSeeOther)
 }
 
@@ -731,8 +693,8 @@ func (a *App) groupsCreate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	name := strings.TrimSpace(r.FormValue("name"))
-	if name == "" {
-		http.Redirect(w, r, "/groups", http.StatusSeeOther)
+	if !samba.ValidAccountName(name) {
+		http.Error(w, "invalid group name", 400)
 		return
 	}
 
@@ -742,15 +704,14 @@ func (a *App) groupsCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := a.store.UpsertGroup(state.Group{
-		Name: name,
-		GID:  gid,
-	}); err != nil {
+	if _, exists, err := a.store.GetGroup(name); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
+	} else if exists {
+		http.Error(w, "group already managed", 409)
+		return
 	}
-
-	if _, err := reconcile.Apply(a.store); err != nil {
+	if err := a.createGroup(name, gid); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
@@ -908,21 +869,24 @@ func (a *App) userGroupsSave(w http.ResponseWriter, r *http.Request) {
 		return res
 	}
 
-	// 1) user must exist on Linux for group assignment
+	// 1) Only a normal Linux user may be managed here.
+	if !samba.ValidAccountName(user) || user == "nobody" {
+		http.Error(w, "not a manageable Linux user", 400)
+		return
+	}
 	if !samba.LinuxUserExists(user) {
 		http.Error(w, "linux user does not exist", 400)
 		return
 	}
 
-	// Ensure user exists in DB as well (needed for FK constraints in user_groups).
+	// Capture Linux IDs for the transaction that registers this user if needed.
 	uid, gid, err := samba.GetLinuxUserUIDGID(user)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	uidVal, gidVal := uid, gid
-	if err := a.store.UpsertUser(state.User{Name: user, UID: &uidVal, GID: &gidVal}); err != nil {
-		http.Error(w, err.Error(), 500)
+	if uid < 1000 {
+		http.Error(w, "not a manageable Linux user", 400)
 		return
 	}
 
@@ -942,12 +906,6 @@ func (a *App) userGroupsSave(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid managed group selection: "+g, 400)
 			return
 		}
-	}
-
-	// Persist desired state in DB after validation.
-	if err := a.store.SetUserGroups(user, selected); err != nil {
-		http.Error(w, err.Error(), 500)
-		return
 	}
 
 	// 2b) Ensure selected groups exist on Linux (optionally with GID)
@@ -989,14 +947,28 @@ func (a *App) userGroupsSave(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pg, err := samba.GetPrimaryGroupName(user)
-	if err == nil && pg != "" {
-		delete(newSet, pg)
+	if err != nil || pg == "" {
+		http.Error(w, "could not determine primary group", 500)
+		return
+	}
+	delete(newSet, pg)
+	previous := make([]string, 0, len(currentGroups))
+	for _, group := range currentGroups {
+		if group != pg {
+			previous = append(previous, group)
+		}
 	}
 
 	// 2e) Apply: set supplementary groups
 	// NOTE: usermod -G sets supplementary groups. Primary group is not changed.
 	newGroups := uniqueSorted(newSet)
-	if err := samba.SetUserSupplementaryGroups(user, newGroups); err != nil {
+	if err := persistAfter(
+		func() error { return samba.SetUserSupplementaryGroups(user, newGroups) },
+		func() error {
+			return a.store.SaveUserGroups(state.User{Name: user, UID: &uid, GID: &gid}, newGroups, managedSet)
+		},
+		func() error { return samba.SetUserSupplementaryGroups(user, previous) },
+	); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}

@@ -20,7 +20,7 @@ func (s *Store) ListGroups() ([]Group, error) {
 		}
 		res = append(res, g)
 	}
-	return res, nil
+	return res, rows.Err()
 }
 
 func (s *Store) UpsertGroup(g Group) error {

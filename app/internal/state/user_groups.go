@@ -1,5 +1,7 @@
 package state
 
+import "database/sql"
+
 func (s *Store) ListUserGroups(user string) ([]string, error) {
 	rows, err := s.DB.Query(
 		`SELECT group_name FROM user_groups WHERE user_name = ? ORDER BY group_name`,
@@ -18,16 +20,26 @@ func (s *Store) ListUserGroups(user string) ([]string, error) {
 		}
 		res = append(res, g)
 	}
-	return res, nil
+	return res, rows.Err()
 }
 
-func (s *Store) SetUserGroups(user string, groups []string) error {
+func (s *Store) SaveUserGroups(user User, groups []string, managed map[string]bool) error {
 	tx, err := s.DB.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
+	if _, err := tx.Exec(`INSERT INTO users(name, uid, gid) VALUES (?, ?, ?) ON CONFLICT(name) DO NOTHING`, user.Name, nullableInt(user.UID), nullableInt(user.GID)); err != nil {
+		return err
+	}
+	if err := replaceUserGroups(tx, user.Name, groups, managed); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func replaceUserGroups(tx *sql.Tx, user string, groups []string, managed map[string]bool) error {
 	if _, err := tx.Exec(
 		`DELETE FROM user_groups WHERE user_name = ?`, user,
 	); err != nil {
@@ -35,6 +47,9 @@ func (s *Store) SetUserGroups(user string, groups []string) error {
 	}
 
 	for _, g := range groups {
+		if !managed[g] {
+			continue
+		}
 		if _, err := tx.Exec(
 			`INSERT INTO user_groups (user_name, group_name) VALUES (?, ?)`,
 			user, g,
@@ -43,7 +58,7 @@ func (s *Store) SetUserGroups(user string, groups []string) error {
 		}
 	}
 
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) ListMemberships() ([]Membership, error) {

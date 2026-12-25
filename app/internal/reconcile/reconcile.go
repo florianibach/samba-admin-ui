@@ -1,9 +1,8 @@
 package reconcile
 
 import (
+	"errors"
 	"fmt"
-	"strings"
-	"time"
 
 	"github.com/florianibach/samba-admin-ui/internal/samba"
 	"github.com/florianibach/samba-admin-ui/internal/state"
@@ -13,131 +12,92 @@ type Result struct {
 	Actions []string
 }
 
+// Apply restores independent records even when one entry cannot be reconciled.
 func Apply(store *state.Store) (*Result, error) {
 	res := &Result{}
-
 	groups, err := store.ListGroups()
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	users, err := store.ListUsers()
 	if err != nil {
-		return nil, err
+		return res, err
 	}
-	mems, err := store.ListMemberships()
+	memberships, err := store.ListMemberships()
 	if err != nil {
-		return nil, err
+		return res, err
 	}
-
-	// 1) Ensure groups (and persist learned GID)
-	for _, g := range groups {
-		if !samba.LinuxGroupExists(g.Name) {
-			if err := samba.CreateLinuxGroup(g.Name, g.GID); err != nil {
-				return nil, fmt.Errorf("create group %s: %w", g.Name, err)
-			}
-			res.Actions = append(res.Actions, "groupadd "+g.Name)
-		}
-
-		// If DB has no GID yet, learn from OS and persist.
-		if g.GID == nil {
-			gid, err := samba.GetLinuxGroupGID(g.Name)
-			if err != nil {
-				return nil, fmt.Errorf("read gid for group %s: %w", g.Name, err)
-			}
-			if gid != nil {
-				if err := store.UpdateGroupGID(g.Name, *gid); err != nil {
-					return nil, fmt.Errorf("persist gid for group %s: %w", g.Name, err)
-				}
-				res.Actions = append(res.Actions, fmt.Sprintf("db: set group %s gid=%d", g.Name, *gid))
-			}
+	var failures []error
+	failedGroups, failedUsers := map[string]bool{}, map[string]bool{}
+	for _, group := range groups {
+		if err := ensureGroup(store, res, group); err != nil {
+			failures = append(failures, fmt.Errorf("restore group %s: %w", group.Name, err))
+			failedGroups[group.Name] = true
 		}
 	}
-
-	// 2) Ensure users (and persist learned UID/GID)
-	for _, u := range users {
-		created := false
-		if !samba.LinuxUserExists(u.Name) {
-			if err := samba.CreateLinuxUser(u.Name, u.UID, u.GID); err != nil {
-				return nil, fmt.Errorf("create user %s: %w", u.Name, err)
-			}
-			res.Actions = append(res.Actions, "useradd "+u.Name)
-			created = true
-		}
-
-		// If DB UID or GID is missing, learn from OS and persist.
-		// We do this even if the user already existed, because DB might be empty/new.
-		if u.UID == nil || u.GID == nil || created {
-			uid, gid, err := samba.GetLinuxUserUIDGID(u.Name)
-			if err != nil {
-				return nil, fmt.Errorf("read uid/gid for user %s: %w", u.Name, err)
-			}
-
-			needPersist := false
-			newUID := uid
-			newGID := gid
-
-			// Only persist if missing (or created). We do NOT "fix" OS here.
-			if u.UID == nil {
-				needPersist = true
-			} else {
-				newUID = *u.UID
-			}
-			if u.GID == nil {
-				needPersist = true
-			} else {
-				newGID = *u.GID
-			}
-
-			// If created, it's safe and useful to persist actual ids to DB.
-			// If not created, we still persist missing values, but we never override existing DB values here.
-			if created {
-				needPersist = true
-				newUID = uid
-				newGID = gid
-			}
-
-			if needPersist {
-				if err := store.UpdateUserIDs(u.Name, newUID, newGID); err != nil {
-					return nil, fmt.Errorf("persist uid/gid for user %s: %w", u.Name, err)
-				}
-				res.Actions = append(res.Actions, fmt.Sprintf("db: set user %s uid=%d gid=%d", u.Name, newUID, newGID))
-			}
+	for _, user := range users {
+		if err := ensureUser(store, res, user); err != nil {
+			failures = append(failures, fmt.Errorf("restore user %s: %w", user.Name, err))
+			failedUsers[user.Name] = true
 		}
 	}
-
-	// 3) Ensure memberships (idempotent)
-	for _, m := range mems {
-		ok, err := samba.IsUserInGroup(m.User, m.Group)
-		if err != nil {
-			return nil, fmt.Errorf("check membership %s in %s: %w", m.User, m.Group, err)
-		}
-		if ok {
+	for _, membership := range memberships {
+		if failedGroups[membership.Group] || failedUsers[membership.User] {
 			continue
 		}
-
-		// best effort: ensure group exists
-		if !samba.LinuxGroupExists(m.Group) {
-			// if a group membership exists in DB, the group should exist in DB too.
-			// but handle gracefully.
-			if err := samba.CreateLinuxGroup(m.Group, nil); err != nil {
-				return nil, fmt.Errorf("create missing group %s for membership: %w", m.Group, err)
+		present, err := samba.IsUserInGroup(membership.User, membership.Group)
+		if err == nil && !present {
+			err = samba.AddUserToGroup(membership.User, membership.Group)
+			if err == nil {
+				res.Actions = append(res.Actions, "add "+membership.User+" to "+membership.Group)
 			}
-			res.Actions = append(res.Actions, "groupadd "+m.Group)
 		}
-
-		if err := samba.AddUserToGroup(m.User, m.Group); err != nil {
-			return nil, fmt.Errorf("add %s to %s: %w", m.User, m.Group, err)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("restore membership %s in %s: %w", membership.User, membership.Group, err))
 		}
-		res.Actions = append(res.Actions, "usermod -aG "+m.Group+" "+m.User)
 	}
+	return res, errors.Join(failures...)
+}
 
-	// Keep for debugging / future timing metrics
-	_ = time.Now()
-
-	// Small cleanup: normalize action strings (optional)
-	for i := range res.Actions {
-		res.Actions[i] = strings.TrimSpace(res.Actions[i])
+func ensureGroup(store *state.Store, res *Result, group state.Group) error {
+	if !samba.LinuxGroupExists(group.Name) {
+		if err := samba.CreateLinuxGroup(group.Name, group.GID); err != nil {
+			return err
+		}
+		res.Actions = append(res.Actions, "create group "+group.Name)
 	}
+	gid, err := samba.GetLinuxGroupGID(group.Name)
+	if err != nil {
+		return err
+	}
+	if group.GID != nil {
+		if *group.GID != *gid {
+			return fmt.Errorf("Linux GID %d differs from stored GID %d", *gid, *group.GID)
+		}
+		return nil
+	}
+	return store.UpdateGroupGID(group.Name, *gid)
+}
 
-	return res, nil
+func ensureUser(store *state.Store, res *Result, user state.User) error {
+	if !samba.LinuxUserExists(user.Name) {
+		if err := samba.CreateLinuxUser(user.Name, user.UID, user.GID); err != nil {
+			return err
+		}
+		res.Actions = append(res.Actions, "create user "+user.Name)
+	}
+	uid, gid, err := samba.GetLinuxUserUIDGID(user.Name)
+	if err != nil {
+		return err
+	}
+	if uid < 1000 || user.Name == "nobody" {
+		return fmt.Errorf("not a manageable Linux user")
+	}
+	if (user.UID != nil && *user.UID != uid) || (user.GID != nil && *user.GID != gid) {
+		return fmt.Errorf("Linux UID/GID differs from stored UID/GID")
+	}
+	if user.UID == nil || user.GID == nil {
+		return store.UpdateUserIDs(user.Name, uid, gid)
+	}
+	return nil
 }

@@ -1,6 +1,8 @@
 package samba
 
 import (
+	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,19 +17,43 @@ func CheckSmbConfIncludesIndex(smbConfPath string, indexPath string) error {
 	if err != nil {
 		return err
 	}
-	txt := string(b)
-
-	// Accept include with either absolute path or with different spacing
-	needle := "include"
-	if !strings.Contains(strings.ToLower(txt), needle) {
-		return fmt.Errorf("smb.conf has no include statements; expected include = %s", indexPath)
+	scanner := bufio.NewScanner(strings.NewReader(string(b)))
+	global := true // Samba treats directives before the first section as global.
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			global = strings.EqualFold(strings.TrimSpace(line[1:len(line)-1]), "global")
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if global && ok && strings.EqualFold(strings.TrimSpace(key), "include") && strings.Trim(strings.TrimSpace(value), `"`) == indexPath {
+			return nil
+		}
 	}
-
-	// Very MVP: require the indexPath string to appear somewhere
-	if !strings.Contains(txt, indexPath) {
-		return fmt.Errorf("missing required include in smb.conf: include = %s", indexPath)
+	if err := scanner.Err(); err != nil {
+		return err
 	}
-	return nil
+	return fmt.Errorf("missing global include in smb.conf: include = %s", indexPath)
+}
+
+func ShareSnippetPath(dir, indexPath, name string) (string, error) {
+	if !shareNameRx.MatchString(name) || name == "." || name == ".." ||
+		strings.EqualFold(name, "global") || strings.EqualFold(name, "homes") || strings.EqualFold(name, "printers") {
+		return "", fmt.Errorf("invalid or reserved share name")
+	}
+	file := filepath.Join(dir, name+".conf")
+	fileAbs, err := filepath.Abs(file)
+	if err != nil {
+		return "", err
+	}
+	indexAbs, err := filepath.Abs(indexPath)
+	if err != nil {
+		return "", err
+	}
+	if strings.EqualFold(fileAbs, indexAbs) {
+		return "", fmt.Errorf("share name is reserved for the shares index")
+	}
+	return file, nil
 }
 
 type CreateShareOptions struct {
@@ -45,7 +71,7 @@ func CreateShareSnippet(snippetDir string, opt CreateShareOptions) (string, erro
 	}
 
 	path := strings.TrimSpace(opt.Path)
-	if path == "" || !strings.HasPrefix(path, "/") {
+	if !filepath.IsAbs(path) || strings.ContainsAny(path+opt.ValidUsers, "\r\n\x00\\") {
 		return "", fmt.Errorf("path must be an absolute path")
 	}
 
@@ -90,8 +116,24 @@ func CreateShareSnippet(snippetDir string, opt CreateShareOptions) (string, erro
 	// Wichtig: Datei endet mit Newline
 	b.WriteString("\n")
 
-	if err := os.WriteFile(file, []byte(b.String()), 0644); err != nil {
+	if err := atomicWrite(file, []byte(b.String()), 0644, true); err != nil {
 		return "", err
 	}
 	return file, nil
+}
+
+func atomicWrite(path string, data []byte, mode os.FileMode, exclusive bool) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".samba-admin-ui-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Chmod(mode), f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	if exclusive {
+		return os.Link(f.Name(), path) // atomic publication that refuses existing files
+	}
+	return os.Rename(f.Name(), path)
 }

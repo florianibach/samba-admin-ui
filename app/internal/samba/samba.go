@@ -7,11 +7,23 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 )
+
+var accountName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9._-]{0,31}$`)
+
+func ValidAccountName(name string) bool { return accountName.MatchString(name) }
+
+func configPath() string {
+	if path := os.Getenv("SMB_CONF"); path != "" {
+		return path
+	}
+	return "/etc/samba/smb.conf"
+}
 
 func run(timeout time.Duration, name string, args ...string) (string, string, int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -23,6 +35,9 @@ func run(timeout time.Duration, name string, args ...string) (string, string, in
 	cmd.Stderr = &errb
 
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		return out.String(), errb.String(), 124, fmt.Errorf("timeout running %s", name)
+	}
 
 	exitCode := 0
 	if err != nil {
@@ -50,6 +65,9 @@ func runWithStdin(timeout time.Duration, stdin string, name string, args ...stri
 	cmd.Stdin = strings.NewReader(stdin)
 
 	err := cmd.Run()
+	if ctx.Err() != nil {
+		return out.String(), errb.String(), 124, fmt.Errorf("timeout running %s", name)
+	}
 
 	exitCode := 0
 	if err != nil {
@@ -141,7 +159,7 @@ func IsSmbdRunning() (bool, string) {
 
 func ReloadConfig() error {
 	// Works without systemd inside containers.
-	_, errStr, code, err := run(5*time.Second, "smbcontrol", "all", "reload-config")
+	_, errStr, code, err := run(5*time.Second, "smbcontrol", "--configfile="+configPath(), "all", "reload-config")
 	if err != nil && code == 0 {
 		return err
 	}
@@ -152,7 +170,7 @@ func ReloadConfig() error {
 }
 
 func ListSambaUsers() ([]string, error) {
-	out, errStr, code, err := run(5*time.Second, "pdbedit", "-L")
+	out, errStr, code, err := run(5*time.Second, "pdbedit", "--configfile="+configPath(), "-L")
 	if err != nil && code == 0 {
 		return nil, err
 	}
@@ -200,6 +218,9 @@ func PathPerms(path string) (bool, string) {
 }
 
 func CreateLinuxUser(name string, uid *int, gid *int) error {
+	if !ValidAccountName(name) || name == "nobody" {
+		return fmt.Errorf("invalid Linux user name")
+	}
 	if gid != nil {
 		if err := EnsureGroupExists(*gid); err != nil {
 			return err
@@ -222,11 +243,22 @@ func CreateLinuxUser(name string, uid *int, gid *int) error {
 	return nil
 }
 
+func DeleteLinuxUser(name string) error {
+	_, stderr, code, err := run(5*time.Second, "userdel", "--", name)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("userdel failed: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
 func CreateSambaUser(name string, password string) error {
 	// smbpasswd reads password twice from stdin
 	// Use: printf "pw\npw\n" | smbpasswd -a -s name
 	in := fmt.Sprintf("%s\n%s\n", password, password)
-	_, errStr, code, err := runWithStdin(8*time.Second, in, "smbpasswd", "-a", "-s", name)
+	_, errStr, code, err := runWithStdin(8*time.Second, in, "smbpasswd", "-c", configPath(), "-a", "-s", "--", name)
 	if err != nil && code == 0 {
 		return err
 	}
@@ -253,7 +285,7 @@ func EnsureGroupExists(gid int) error {
 
 func SetSambaPassword(name, password string) error {
 	in := fmt.Sprintf("%s\n%s\n", password, password)
-	_, errStr, code, err := runWithStdin(8*time.Second, in, "smbpasswd", "-s", name)
+	_, errStr, code, err := runWithStdin(8*time.Second, in, "smbpasswd", "-c", configPath(), "-s", "--", name)
 	if err != nil && code == 0 {
 		return err
 	}
@@ -264,7 +296,7 @@ func SetSambaPassword(name, password string) error {
 }
 
 func EnableSambaUser(name string) error {
-	_, errStr, code, _ := run(5*time.Second, "smbpasswd", "-e", name)
+	_, errStr, code, _ := run(5*time.Second, "smbpasswd", "-c", configPath(), "-e", "--", name)
 	if code != 0 {
 		return fmt.Errorf("smbpasswd -e failed: %s", strings.TrimSpace(errStr))
 	}
@@ -272,7 +304,7 @@ func EnableSambaUser(name string) error {
 }
 
 func DisableSambaUser(name string) error {
-	_, errStr, code, _ := run(5*time.Second, "smbpasswd", "-d", name)
+	_, errStr, code, _ := run(5*time.Second, "smbpasswd", "-c", configPath(), "-d", "--", name)
 	if code != 0 {
 		return fmt.Errorf("smbpasswd -d failed: %s", strings.TrimSpace(errStr))
 	}
@@ -280,7 +312,7 @@ func DisableSambaUser(name string) error {
 }
 
 func DeleteSambaUser(name string) error {
-	_, errStr, code, _ := run(5*time.Second, "smbpasswd", "-x", name)
+	_, errStr, code, _ := run(5*time.Second, "smbpasswd", "-c", configPath(), "-x", "--", name)
 	if code != 0 {
 		return fmt.Errorf("smbpasswd -x failed: %s", strings.TrimSpace(errStr))
 	}

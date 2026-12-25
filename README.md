@@ -70,7 +70,7 @@ services:
     image: floibach/samba-admin-ui:latest
     container_name: samba-admin-ui
     ports:
-      - "8080:8080"
+      - "${UI_BIND_IP:-127.0.0.1}:8080:8080"
       # Uncomment to allow SMB clients to connect over the network:
       # - "445:445/tcp"
     volumes:
@@ -90,6 +90,19 @@ services:
 Run `docker compose up -d`, then open `http://localhost:8080` on the Docker host.
 The container creates `./samba-admin-ui/samba/smb.conf` if the file is absent.
 
+### Optional admin login
+
+Existing deployments can keep running without an application login. **Without authentication, anyone who can reach the UI can change your Samba setup.** The examples bind the UI port to localhost; if you need a different bind address, set `UI_BIND_IP` and restrict access. An authenticated HTTPS reverse proxy (preserving the original `Host`) or an SSH tunnel is recommended for remote access.
+
+To enable Basic Auth, save the [Compose override](compose.auth.yml) as `compose.auth.yml` next to your Compose file, and create its password file once:
+
+```sh
+(umask 077; mkdir -p secrets && set -C && openssl rand -base64 32 > secrets/ui_admin_password)
+docker compose -f docker-compose.yml -f compose.auth.yml up -d
+```
+
+Sign in as `admin` with the password in the file. Set `UI_ADMIN_USER` to change the username. `UI_ADMIN_PASSWORD_FILE` enables the login and points to the file inside the container. When set, the app refuses to start if the file is unreadable or is not a single line of at least 20 bytes. Keep it private and restart the container after rotating the password. Do not expose Basic Auth over plain HTTP to the network. The admin login is separate from Samba users.
+
 ### Using an existing `smb.conf`
 
 Before starting the container, copy your config to `./samba-admin-ui/samba/smb.conf`.
@@ -100,6 +113,7 @@ include = /etc/samba/shares.d/ui/shares.conf
 ```
 
 Keep the `/etc/samba` directory mount writable so the UI can manage share definitions under `shares.d`. Do not add a separate `smb.conf` bind mount to this example.
+If your custom configuration disables NetBIOS, set `ENABLE_NMBD=false` for the container. `SMB_CONF` selects the same file for the UI, Samba tools and daemons.
 
 ### Troubleshooting: `smb.conf` is a directory
 

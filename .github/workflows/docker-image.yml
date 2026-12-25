@@ -7,7 +7,11 @@ on:
       - "README.md"
       - ".github/workflows/dockerhub-description.yml"
       - ".github/ISSUE_TEMPLATE/**"
-      
+
+concurrency:
+  group: docker-image-master
+  cancel-in-progress: false
+
 jobs:
   docker:
     runs-on: ubuntu-latest
@@ -19,6 +23,17 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0  # wichtig für git tags
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app/go.mod
+          cache-dependency-path: app/go.sum
+
+      - name: Test and vet
+        working-directory: app
+        run: |
+          go test ./...
+          go vet ./...
 
       - name: Calculate version
         id: version
@@ -37,11 +52,6 @@ jobs:
 
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "Calculated version: $VERSION"
-
-      - name: Create git tag
-        run: |
-          git tag ${{ steps.version.outputs.version }}
-          git push origin ${{ steps.version.outputs.version }}
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
@@ -72,3 +82,10 @@ jobs:
           platforms: linux/amd64,linux/arm64,linux/arm/v7
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Tag the published release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git tag "$VERSION"
+          git push origin "refs/tags/$VERSION"

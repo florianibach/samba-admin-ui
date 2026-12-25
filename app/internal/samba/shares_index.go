@@ -1,6 +1,7 @@
 package samba
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -8,76 +9,131 @@ import (
 	"strings"
 )
 
-func indexBlock(shareName, shareFile string, disabled bool) string {
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("\n; samba-admin-ui:begin %s\n", shareName))
-	b.WriteString(fmt.Sprintf("[%s]\n", shareName))
-	b.WriteString(fmt.Sprintf("   include = %s\n", shareFile))
+func indexBlock(name, file string, disabled bool) string {
+	extra := ""
 	if disabled {
-		b.WriteString("   available = no\n")
-		b.WriteString("   browseable = no\n")
+		extra = "   available = no\n   browseable = no\n"
 	}
-	b.WriteString(fmt.Sprintf("; samba-admin-ui:end %s\n", shareName))
-	return b.String()
+	return fmt.Sprintf("\n; samba-admin-ui:begin %s\n[%s]\n   include = %s\n%s; samba-admin-ui:end %s\n", name, name, file, extra, name)
 }
 
-func EnsureIndexReferencesShare(indexPath string, shareName string, shareFilePath string) error {
-	if err := os.MkdirAll(filepath.Dir(indexPath), 0755); err != nil {
+type fileSnapshot struct {
+	path   string
+	data   []byte
+	mode   os.FileMode
+	exists bool
+}
+
+func snapshot(path string) (fileSnapshot, error) {
+	s := fileSnapshot{path: path, mode: 0644}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return s, err
+	}
+	if !info.Mode().IsRegular() {
+		return s, fmt.Errorf("not a regular file: %s", path)
+	}
+	s.exists, s.mode = true, info.Mode().Perm()
+	s.data, err = os.ReadFile(path)
+	return s, err
+}
+
+func (s fileSnapshot) restore() error {
+	if s.exists {
+		return atomicWrite(s.path, s.data, s.mode, false)
+	}
+	if err := os.Remove(s.path); !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-
-	existing := ""
-	if b, err := os.ReadFile(indexPath); err == nil {
-		existing = string(b)
-	}
-
-	// If already referenced (either marker-block or plain include), do nothing.
-	if strings.Contains(existing, shareFilePath) || strings.Contains(existing, fmt.Sprintf("[%s]", shareName)) {
-		return nil
-	}
-
-	newContent := existing + indexBlock(shareName, shareFilePath, false)
-	return os.WriteFile(indexPath, []byte(newContent), 0644)
+	return nil
 }
 
-func SetShareDisabled(indexPath, shareName, shareFilePath string, disabled bool) error {
-	if err := os.MkdirAll(filepath.Dir(indexPath), 0755); err != nil {
+// ApplyShareChange requires the caller to serialize changes to the index.
+// A reload/validation failure restores both files, then tries to reload the old config.
+func ApplyShareChange(conf, dir, indexPath, name, action string, options CreateShareOptions) error {
+	if err := CheckSmbConfIncludesIndex(conf, indexPath); err != nil {
 		return err
 	}
-
-	existing := ""
-	if b, err := os.ReadFile(indexPath); err == nil {
-		existing = string(b)
-	}
-
-	// Prefer marker-based replace
-	re := regexp.MustCompile(`(?s)\n; samba-admin-ui:begin ` + regexp.QuoteMeta(shareName) + `\n.*?; samba-admin-ui:end ` + regexp.QuoteMeta(shareName) + `\n`)
-	if re.MatchString(existing) {
-		repl := indexBlock(shareName, shareFilePath, disabled)
-		out := re.ReplaceAllString(existing, repl)
-		return os.WriteFile(indexPath, []byte(out), 0644)
-	}
-
-	// Fallback: if no marker exists, append a managed marker block and keep old one
-	// (MVP-safe: avoids accidentally deleting user-managed content)
-	out := existing + indexBlock(shareName, shareFilePath, disabled)
-	return os.WriteFile(indexPath, []byte(out), 0644)
-}
-
-func RemoveShareFromIndex(indexPath, shareName string) error {
-	b, err := os.ReadFile(indexPath)
+	file, err := ShareSnippetPath(dir, indexPath, name)
 	if err != nil {
 		return err
 	}
-	existing := string(b)
-
-	// Remove marker block if present
-	re := regexp.MustCompile(`(?s)\n; samba-admin-ui:begin ` + regexp.QuoteMeta(shareName) + `\n.*?; samba-admin-ui:end ` + regexp.QuoteMeta(shareName) + `\n`)
-	if re.MatchString(existing) {
-		out := re.ReplaceAllString(existing, "\n")
-		return os.WriteFile(indexPath, []byte(out), 0644)
+	index, err := snapshot(indexPath)
+	if err != nil {
+		return err
 	}
-
-	// No marker -> do not attempt risky deletes in MVP
-	return fmt.Errorf("share block for %s not managed by UI (no markers found)", shareName)
+	snippet, err := snapshot(file)
+	if err != nil {
+		return err
+	}
+	if a, e1 := os.Stat(indexPath); e1 == nil {
+		if b, e2 := os.Stat(file); e2 == nil && os.SameFile(a, b) {
+			return fmt.Errorf("share snippet and index are the same file")
+		}
+	}
+	q := regexp.QuoteMeta(name)
+	block := regexp.MustCompile(`(?ms)^; samba-admin-ui:begin ` + q + `\n.*?^; samba-admin-ui:end ` + q + `\n`)
+	var updated []byte
+	switch action {
+	case "create":
+		sections, _, err := ReadEffectiveConfig(conf)
+		if err != nil {
+			return err
+		}
+		if snippet.exists || regexp.MustCompile(`(?mi)^\s*\[`+q+`\]\s*$`).Match(index.data) {
+			return fmt.Errorf("share already exists: %s", name)
+		}
+		for existing := range sections {
+			if strings.EqualFold(existing, name) {
+				return fmt.Errorf("share already exists: %s", name)
+			}
+		}
+		options.Name = name
+		if _, err := CreateShareSnippet(dir, options); err != nil {
+			return err
+		}
+		updated = append(index.data, indexBlock(name, file, false)...)
+	case "enable", "disable", "delete":
+		if !snippet.exists || len(block.FindAllIndex(index.data, -1)) != 1 {
+			return fmt.Errorf("share has no unique managed entry: %s", name)
+		}
+		updated = block.ReplaceAllFunc(index.data, func(_ []byte) []byte {
+			if action == "delete" {
+				return nil
+			}
+			return []byte(strings.TrimPrefix(indexBlock(name, file, action == "disable"), "\n"))
+		})
+	default:
+		return fmt.Errorf("unknown share action: %s", action)
+	}
+	if err := os.MkdirAll(filepath.Dir(indexPath), 0755); err != nil {
+		if action == "create" {
+			return errors.Join(err, snippet.restore())
+		}
+		return err
+	}
+	if err := atomicWrite(indexPath, updated, index.mode, !index.exists); err != nil {
+		if action == "create" {
+			return errors.Join(err, snippet.restore())
+		}
+		return err
+	}
+	if action == "delete" {
+		err = os.Remove(file)
+	}
+	if err == nil {
+		if ok, msg := TestparmOK(conf); !ok {
+			err = fmt.Errorf("validate Samba config: %s", msg)
+		}
+	}
+	if err == nil {
+		err = ReloadConfig()
+	}
+	if err != nil {
+		return errors.Join(err, snippet.restore(), index.restore(), ReloadConfig())
+	}
+	return nil
 }

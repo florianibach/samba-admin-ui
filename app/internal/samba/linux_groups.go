@@ -13,6 +13,9 @@ func LinuxGroupExists(name string) bool {
 }
 
 func CreateLinuxGroup(name string, gid *int) error {
+	if !ValidAccountName(name) {
+		return fmt.Errorf("invalid Linux group name")
+	}
 	args := []string{}
 	if gid != nil {
 		args = append(args, "-g", strconv.Itoa(*gid))
