@@ -35,7 +35,7 @@ Thank you for your support!
 - Runs fully containerized
 - Uses SQLite for internal state
 - Linux users are created automatically on container start if missing
-- Samba configuration (`smb.conf`) is mounted read-only
+- On first start, the container creates a default `smb.conf` if none exists
 - No direct editing of system files through the UI
 - Runs on Raspberry Pi
 
@@ -55,20 +55,26 @@ This is a **homelab-focused tool**.
 
 ## Docker Usage
 
+The example below uses the published Docker Hub image. The repository's
+[`docker-compose.yml`](docker-compose.yml) builds from source and uses
+machine-specific bind paths; adapt those paths if you use it instead. Both
+setups mount `/etc/samba` as a directory, without a separate `smb.conf` mount.
+
 ### Minimal `docker-compose.yml`
+
+Replace `/srv/disk0` with an existing directory on the Docker host that you want to share.
 
 ```yaml
 services:
   samba-admin-ui:
-    image: ghcr.io/florianibach/samba-admin-ui:latest
+    image: floibach/samba-admin-ui:latest
     container_name: samba-admin-ui
     ports:
       - "8080:8080"
+      # Uncomment to allow SMB clients to connect over the network:
+      # - "445:445/tcp"
     volumes:
-      # (optional) Samba config (read-only)
-      - ./samba-admin-ui/samba/smb.conf:/etc/samba/smb.conf:ro      
-
-      # UI-managed share definitions
+      # Writable Samba configuration and UI-managed share definitions
       - ./samba-admin-ui/samba:/etc/samba
 
       # Samba internal databases (users, passwords, state)
@@ -79,13 +85,25 @@ services:
 
       # Actual share paths on the host
       - /srv/disk0:/shares
-````
-
-Then open:
-
 ```
-http://localhost:8080
+
+Run `docker compose up -d`, then open `http://localhost:8080` on the Docker host.
+The container creates `./samba-admin-ui/samba/smb.conf` if the file is absent.
+
+### Using an existing `smb.conf`
+
+Before starting the container, copy your config to `./samba-admin-ui/samba/smb.conf`.
+It must be a regular file. Add this line at the end of its `[global]` section, before any share sections:
+
+```ini
+include = /etc/samba/shares.d/ui/shares.conf
 ```
+
+Keep the `/etc/samba` directory mount writable so the UI can manage share definitions under `shares.d`. Do not add a separate `smb.conf` bind mount to this example.
+
+### Troubleshooting: `smb.conf` is a directory
+
+If you used an older example with a separate `smb.conf` bind mount, Docker Compose may have created a directory at a missing host file path. Remove the separate file-mount line from Compose and check `./samba-admin-ui/samba/smb.conf` on the Docker host. If that path is a directory, inspect it and move it aside without deleting its contents. Then rerun `docker compose up -d` to generate the default file, or place your own config there first.
 
 ---
 
@@ -104,10 +122,7 @@ You should persist at least:
 
 * `/var/lib/samba` – Samba users and passwords
 * `/data/` – internal application state
-* `/etc/samba/shares.d` – UI-managed shares
-
-If you want to mount an existing samba configuration, mount (you can mount this as read-only):
-* `/etc/samba/smb.conf` - must contain `include = /etc/samba/shares.d/ui/shares.conf` at the end of the global section
+* `/etc/samba` – `smb.conf` and UI-managed shares under `shares.d`
 
 
 ---
